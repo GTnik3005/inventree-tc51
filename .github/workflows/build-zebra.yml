@@ -1,0 +1,89 @@
+name: InvenTree 1.1.0 - Zebra Android 6
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-zebra.yml'
+      - 'scripts/patch_android6.py'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout build package
+        uses: actions/checkout@v4
+      - name: Fetch official app release
+        run: |
+          mkdir -p output
+          git clone --depth 1 --branch 1.1.0 https://github.com/inventree/inventree-app.git upstream
+          git -C upstream rev-parse HEAD | tee output/upstream-commit.txt
+          [[ "$(git -C upstream rev-parse HEAD)" == 7c0d684* ]]
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up legacy Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.32.8'
+          channel: stable
+      - name: Install Android SDK components
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 2>&1 | tee output/android-sdk.log
+          flutter --version | tee output/flutter-version.txt
+      - name: Apply minimal compatibility changes
+        run: |
+          python3 scripts/patch_android6.py upstream
+          git -C upstream diff --check
+          git -C upstream diff > output/compatibility.patch
+          git -C upstream diff --exit-code -- lib assets res ios
+      - name: Resolve dependencies and build signed test APK
+        working-directory: upstream
+        run: |
+          flutter pub get 2>&1 | tee ../output/pub-get.log
+          cp pubspec.lock ../output/pubspec.lock
+          flutter gen-l10n 2>&1 | tee ../output/l10n.log
+          flutter build apk --release --target-platform android-arm,android-arm64 2>&1 | tee ../output/build.log
+          git diff --exit-code -- lib assets res ios
+      - name: Verify Android 6 and ARM support
+        run: |
+          apk=upstream/build/app/outputs/flutter-apk/app-release.apk
+          test -f "$apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/aapt" dump badging "$apk" > output/apk-info.txt
+          cat output/apk-info.txt
+          grep -Fx "sdkVersion:'23'" output/apk-info.txt
+          grep -F "package: name='inventree.inventree_app'" output/apk-info.txt
+          unzip -Z1 "$apk" | grep -Fx 'lib/armeabi-v7a/libflutter.so'
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libflutter.so'
+          "$tools/apksigner" verify --min-sdk-version 23 --verbose "$apk" | tee output/signature.txt
+          cp "$apk" output/InvenTree-1.1.0-Zebra-Android6-test.apk
+          (cd output && sha256sum *.apk > SHA256SUMS.txt)
+      - name: Upload APK (only if verified)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: InvenTree-Zebra-Android6-APK
+          path: |
+            output/*.apk
+            output/SHA256SUMS.txt
+            output/apk-info.txt
+          if-no-files-found: error
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: InvenTree-build-diagnostics
+          path: |
+            output/*.log
+            output/*.txt
+            output/*.patch
+            output/pubspec.lock
+          if-no-files-found: warn
