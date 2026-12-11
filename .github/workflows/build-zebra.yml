@@ -51,13 +51,20 @@ jobs:
           git -C upstream diff --check
           git -C upstream diff > output/compatibility.patch
           git -C upstream diff --exit-code -- lib assets res ios
+      - name: Prepare official localization files
+        working-directory: upstream/lib/l10n
+        run: |
+          python3 collect_translations.py 2>&1 | tee ../../../output/collect-translations.log
+          test -s collected/app_en.arb
+          test -s supported_locales.dart
       - name: Resolve dependencies and build signed test APK
         working-directory: upstream
         run: |
+          set -o pipefail
           flutter pub get 2>&1 | tee ../output/pub-get.log
           cp pubspec.lock ../output/pubspec.lock
           flutter gen-l10n 2>&1 | tee ../output/l10n.log
-          flutter build apk --release --target-platform android-arm,android-arm64 2>&1 | tee ../output/build.log
+          flutter build apk --release --no-tree-shake-icons --target-platform android-arm,android-arm64 2>&1 | tee ../output/build.log
           git diff --exit-code -- lib assets res ios
       - name: Verify Android 6 and ARM support
         run: |
