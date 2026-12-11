@@ -49,8 +49,54 @@ jobs:
         run: |
           python3 scripts/patch_android6.py upstream
           git -C upstream diff --check
-          git -C upstream diff > output/compatibility.patch
           git -C upstream diff --exit-code -- lib assets res ios
+      - name: Backport Flutter 3.35 theme selector
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+          
+          path = Path('upstream/lib/widget/drawer.dart')
+          source = path.read_text(encoding='utf-8')
+          # Match only the theme dialog, not the navigation drawer or inventory screens.
+          start = source.index('class ThemeSelectionDialog ')
+          end = source.index('class InvenTreeDrawer ', start)
+          dialog = source[start:end]
+          
+          def once(text, pattern, replacement):
+              updated, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+              if count != 1:
+                  raise RuntimeError(f'Expected exactly one match, got {count}: {pattern}')
+              return updated
+          
+          # Extract the original callback unchanged, and give it an explicit legacy type.
+          pattern = (r'(?m)^(?P<indent>[ \t]*)RadioGroup<AdaptiveThemeMode>\(\s*'
+                     r'groupValue:\s*currentThemeMode,\s*onChanged:\s*\(value\)\s*'
+                     r'(?P<body>\{.*?\})\s*,\s*child:\s*Column\(')
+          match = re.search(pattern, dialog, flags=re.DOTALL)
+          if not match:
+              raise RuntimeError('Unexpected upstream theme selector; refusing to guess')
+          callback = match.group('body')
+          indent = match.group('indent')
+          # Keep both original Column layouts, remove only the RadioGroup wrapper.
+          dialog = dialog[:match.start()] + indent + 'Column(' + dialog[match.end():]
+          # Remove the closing parenthesis that belonged to RadioGroup.
+          dialog = once(dialog, r'(?m)^([ \t]*)\],\s*\n[ \t]*\),\s*\n' + re.escape(indent) + r'\),\s*\n([ \t]*\],)', r'\1],\n' + indent + r'),\n\2')
+          # All three radio choices still share the same selection and callback.
+          dialog, count = re.subn(r'(RadioListTile<AdaptiveThemeMode>\(\s*\n)([ \t]*)',
+                                  r'\1\2groupValue: currentThemeMode,\n\2onChanged: changeTheme,\n\2', dialog)
+          if count != 3:
+              raise RuntimeError(f'Expected three theme radio tiles, got {count}')
+          dialog = once(dialog, r'(?m)^([ \t]*)return AlertDialog\(',
+                        lambda m: m.group(1) + 'void changeTheme(AdaptiveThemeMode? value) ' + callback + '\n' + m.group(1) + 'return AlertDialog(')
+          if 'RadioGroup<' in dialog:
+              raise RuntimeError('RadioGroup still present')
+          path.write_text(source[:start] + dialog + source[end:], encoding='utf-8')
+          print('Backported theme radio selection; all three options and original callback retained.')
+          PYTHON
+          git -C upstream diff --check
+          git -C upstream diff > output/compatibility.patch
+          git -C upstream diff --exit-code -- lib assets res ios ':!lib/widget/drawer.dart'
       - name: Prepare official localization files
         working-directory: upstream/lib/l10n
         run: |
@@ -64,8 +110,13 @@ jobs:
           flutter pub get 2>&1 | tee ../output/pub-get.log
           cp pubspec.lock ../output/pubspec.lock
           flutter gen-l10n 2>&1 | tee ../output/l10n.log
-          flutter build apk --release --no-tree-shake-icons --target-platform android-arm,android-arm64 2>&1 | tee ../output/build.log
-          git diff --exit-code -- lib assets res ios
+          if ! flutter build apk --release --no-tree-shake-icons --target-platform android-arm,android-arm64 2>&1 | tee ../output/build.log; then
+            echo '::group::All reported compiler errors'
+            grep -nE -B 1 -A 5 'Error:|error:|requires SDK version|requires Flutter' ../output/build.log || true
+            echo '::endgroup::'
+            exit 1
+          fi
+          git diff --exit-code -- lib assets res ios ':!lib/widget/drawer.dart'
       - name: Verify Android 6 and ARM support
         run: |
           apk=upstream/build/app/outputs/flutter-apk/app-release.apk
