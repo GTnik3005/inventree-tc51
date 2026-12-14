@@ -123,6 +123,77 @@ jobs:
           python3 collect_translations.py 2>&1 | tee ../../../output/collect-translations.log
           test -s collected/app_en.arb
           test -s supported_locales.dart
+      - name: Configure Maven Central mirror for app and Flutter Gradle builds
+        run: |
+          # Flutter's included Gradle build has independent plugin repositories.
+          flutter_root="$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")"
+          export FLUTTER_GRADLE_DIR="$flutter_root/packages/flutter_tools/gradle"
+          test -f "$FLUTTER_GRADLE_DIR/settings.gradle.kts"
+          python3 - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+
+          mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          flutter_settings = Path(os.environ['FLUTTER_GRADLE_DIR']) / 'settings.gradle.kts'
+          app_settings = Path('upstream/android/settings.gradle')
+          app_build = Path('upstream/android/build.gradle')
+
+          for path, kotlin in [(flutter_settings, True), (app_settings, False), (app_build, False)]:
+              text = path.read_text(encoding='utf-8')
+              declaration = ('maven { url = uri("' + mirror + '") }' if kotlin
+                             else "maven { url = uri('" + mirror + "') }")
+              # Replace direct Central declarations so Gradle does not hit its rate limit first.
+              text, count = re.subn(r'(?m)^([ \t]*)mavenCentral\(\)[ \t]*$',
+                                    lambda m: m.group(1) + declaration, text)
+              if count != 1:
+                  raise RuntimeError(f'Expected one Maven Central declaration in {path}, got {count}')
+              if path == flutter_settings:
+                  # Flutter 3.32.8 defaults to the plugin portal. Search the mirror first,
+                  # retaining the portal for Gradle plugin marker artifacts.
+                  if re.search(r'(?m)^\s*pluginManagement\s*\{', text):
+                      raise RuntimeError('Unexpected Flutter settings layout')
+                  text = ('pluginManagement {\n    repositories {\n        ' + declaration
+                          + '\n        gradlePluginPortal()\n    }\n}\n\n' + text)
+              path.write_text(text, encoding='utf-8')
+              print(f'Configured Maven mirror: {path}')
+              print(text)
+          PYTHON
+          # Also redirect standard Central declarations in Android plugin subprojects
+          # loaded later from the Dart package cache. Do not add project repositories
+          # to builds that disallow them, and leave Google/Gradle repositories intact.
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/init.d"
+          cat > "$gradle_home/init.d/99-inventree-central-mirror.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def redirectCentral = { repositories ->
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository &&
+                      repo.url != null &&
+                      repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] &&
+                      repo.url.path.replaceAll('/+$', '') == '/maven2') {
+                      repo.setUrl(mirror)
+                      println("InvenTree CI: redirected ${repo.name} to Google Maven Central mirror")
+                  }
+              }
+          }
+          gradle.beforeSettings { settings ->
+              redirectCentral(settings.pluginManagement.repositories)
+              redirectCentral(settings.dependencyResolutionManagement.repositories)
+          }
+          gradle.beforeProject { project ->
+              redirectCentral(project.buildscript.repositories)
+              redirectCentral(project.repositories)
+          }
+          GRADLE
+          # Probe the exact dependency that failed, using the mirror from this runner.
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 60 \
+            'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin-api/2.0.20/kotlin-gradle-plugin-api-2.0.20.pom' \
+            -o output/kotlin-gradle-plugin-api-2.0.20.pom
+          test -s output/kotlin-gradle-plugin-api-2.0.20.pom
+          echo 'Google Maven Central mirror probe passed.'
       - name: Resolve dependencies and build signed test APK
         working-directory: upstream
         run: |
@@ -199,6 +270,7 @@ jobs:
             output/*.log
             output/*.txt
             output/*.patch
+            output/*.pom
             output/pubspec.lock
           if-no-files-found: warn
       - name: Confirm APK artifact was uploaded
