@@ -1,11 +1,6 @@
-name: InvenTree 1.1.0 - Zebra Android 6
+name: InvenTree Dual Mode - Zebra Android 6
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/build-zebra.yml'
-      - 'scripts/patch_android6.py'
 permissions:
   contents: read
 jobs:
@@ -29,6 +24,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Set up Gradle dependency cache
+        uses: gradle/actions/setup-gradle@v4
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
         with:
@@ -115,6 +112,11 @@ jobs:
           git -C upstream diff --check
           git -C upstream diff > output/compatibility.patch
           git -C upstream diff --exit-code -- lib assets res ios ':!lib/widget/drawer.dart'
+      - name: Install standalone inventory module
+        run: |
+          python3 scripts/patch_dual_mode.py upstream
+          git -C upstream diff --check
+          git -C upstream diff > output/dual-mode.patch
       - name: Prepare official localization files
         working-directory: upstream/lib/l10n
         run: |
@@ -138,13 +140,31 @@ jobs:
           print('Verified audio_session 0.2.3')
           PYTHON
           flutter gen-l10n 2>&1 | tee ../output/l10n.log
-          if ! flutter build apk --release --no-tree-shake-icons --target-platform android-arm,android-arm64 2>&1 | tee ../output/build.log; then
+          flutter test test/shop_store_test.dart 2>&1 | tee ../output/standalone-tests.log
+          # Retry only HTTP rate-limiting failures, not Dart or Android errors.
+          build_ok=false
+          for attempt in 1 2 3; do
+            echo "APK build attempt $attempt of 3"
+            if flutter build apk --release --no-tree-shake-icons --target-platform android-arm,android-arm64 2>&1 | tee "../output/build-attempt-$attempt.log"; then
+              cp "../output/build-attempt-$attempt.log" ../output/build.log
+              build_ok=true
+              break
+            fi
+            cp "../output/build-attempt-$attempt.log" ../output/build.log
+            if [[ "$attempt" == 3 ]] || ! grep -qiE 'status code 429|HTTP[^[:alnum:]]*429|429 Too Many Requests|Too Many Requests' ../output/build.log; then
+              break
+            fi
+            delay=$((attempt * 90))
+            echo "Repository rate limit detected. Retrying in $delay seconds."
+            sleep "$delay"
+          done
+          if [[ "$build_ok" != true ]]; then
             echo '::group::All reported compiler errors'
-            grep -nE -B 1 -A 5 'Error:|error:|requires SDK version|requires Flutter|uses-sdk:minSdkVersion|Manifest merger failed|requires a higher Android SDK version|What went wrong|Execution failed for task' ../output/build.log || true
+            grep -nE -B 1 -A 5 'Error:|error:|requires SDK version|requires Flutter|uses-sdk:minSdkVersion|Manifest merger failed|requires a higher Android SDK version|What went wrong|Execution failed for task|status code 429|Too Many Requests' ../output/build.log || true
             echo '::endgroup::'
             exit 1
           fi
-          git diff --exit-code -- lib assets res ios ':!lib/widget/drawer.dart'
+          git diff --exit-code -- assets res ios
       - name: Verify Android 6 and ARM support
         run: |
           apk=upstream/build/app/outputs/flutter-apk/app-release.apk
@@ -153,18 +173,18 @@ jobs:
           "$tools/aapt" dump badging "$apk" > output/apk-info.txt
           cat output/apk-info.txt
           grep -Fx "sdkVersion:'23'" output/apk-info.txt
-          grep -F "package: name='inventree.inventree_app'" output/apk-info.txt
+          grep -F "package: name='inventree.inventree_app.dualtest'" output/apk-info.txt
           unzip -Z1 "$apk" | grep -Fx 'lib/armeabi-v7a/libflutter.so'
           unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libflutter.so'
           "$tools/apksigner" verify --min-sdk-version 23 --verbose "$apk" | tee output/signature.txt
-          cp "$apk" output/InvenTree-1.1.0-Zebra-Android6-test.apk
+          cp "$apk" output/InvenTree-DualMode-Zebra-Android6-test.apk
           (cd output && sha256sum *.apk > SHA256SUMS.txt)
       - name: Upload APK (only if verified)
         id: upload_apk
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: InvenTree-Zebra-Android6-APK
+          name: InvenTree-DualMode-APK
           path: |
             output/*.apk
             output/SHA256SUMS.txt
@@ -174,7 +194,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: InvenTree-build-diagnostics
+          name: InvenTree-DualMode-diagnostics
           path: |
             output/*.log
             output/*.txt
@@ -187,11 +207,11 @@ jobs:
           ARTIFACT_ID: ${{ steps.upload_apk.outputs.artifact-id }}
           ARTIFACT_URL: ${{ steps.upload_apk.outputs.artifact-url }}
         run: |
-          test -s output/InvenTree-1.1.0-Zebra-Android6-test.apk
+          test -s output/InvenTree-DualMode-Zebra-Android6-test.apk
           test -n "$ARTIFACT_ID"
           test -n "$ARTIFACT_URL"
           {
             echo '## Android 6 APK built, verified and uploaded'
-            echo "[Download InvenTree-Zebra-Android6-APK]($ARTIFACT_URL)"
+            echo "[Download InvenTree-DualMode-APK]($ARTIFACT_URL)"
             echo "Artifact ID: $ARTIFACT_ID"
           } >> "$GITHUB_STEP_SUMMARY"
